@@ -25,8 +25,7 @@
     #roleModal {
         position: fixed;
         inset: 0;
-        background: rgba(0, 0, 0, 0.85);
-        backdrop-filter: blur(6px);
+        background: rgba(0, 0, 0, 0.90);
         z-index: 100;
         display: flex;
         flex-direction: column;
@@ -110,8 +109,7 @@
     }
 
     #adminDrawer {
-        background: rgba(15, 23, 42, 0.90);
-        backdrop-filter: blur(8px);
+        background: rgba(15, 23, 42, 0.92);
         border: 1px solid rgba(255, 255, 255, 0.2);
         padding: 12px;
         border-radius: 14px;
@@ -425,6 +423,7 @@
     <div id="adminControls">
         <button class="spin-trigger" style="background:#007bff;" onclick="startNormalDraw()">Spin (Space)</button>
         <button class="spin-trigger" style="background:#d97706;" onclick="startGrandDraw()">Grand (Shift)</button>
+        <button class="spin-trigger" style="background:#dc2626;" onclick="resetDisplay()">Reset</button>
     </div>
 </div>
 
@@ -612,6 +611,26 @@
 
         winSound.pause();
         winSound.currentTime = 0;
+    }
+
+       function resetDisplay() {
+        if (userRole !== "admin") return;
+        if (!confirm("Reset paparan dan padam semua senarai nombor cabutan?")) return;
+
+        isDrawing = false;
+        resetEffects();
+        result.textContent = "";
+        document.getElementById("fireworksCanvas").style.display = "none";
+
+        numbers = [];
+        const area = document.getElementById("numberInput");
+        if (area) area.value = "";
+        saveListToStorage();
+        updateCountBadge();
+
+        broadcastState({
+            state: "reset"
+        });
     }
 
     function playSpinSound(isGrand = false) {
@@ -884,6 +903,11 @@
                     grandLabel.classList.remove("show");
                     grandOverlay.className = "";
                 }, 6000);
+            }
+            else if (data.state === "reset") {
+                resetEffects();
+                result.textContent = "";
+                document.getElementById("fireworksCanvas").style.display = "none";
             }
         });
     }
