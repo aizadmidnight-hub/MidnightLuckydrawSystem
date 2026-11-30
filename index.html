@@ -6,8 +6,8 @@
 <title>Lucky Draw Live</title>
 
 <!-- Firebase SDK -->
-<script src="https://www.gstatic.com/firebasejs/9.22.0/firebase-app-compat.js"></script>
-<script src="https://www.gstatic.com/firebasejs/9.22.0/firebase-database-compat.js"></script>
+<script defer src="https://www.gstatic.com/firebasejs/9.22.0/firebase-app-compat.js"></script>
+<script defer src="https://www.gstatic.com/firebasejs/9.22.0/firebase-database-compat.js"></script>
 
 <style>
     * { box-sizing: border-box; }
@@ -76,6 +76,8 @@
         transition: transform 0.15s;
     }
     .role-btn:active { transform: scale(0.97); }
+    .role-btn, .spin-trigger, #toggleBtn { touch-action: manipulation; }
+    #roleModal { overflow-anchor: none; }
     .btn-peserta { background: #28a745; color: white; }
     .btn-admin { background: #ffc107; color: black; }
 
@@ -238,10 +240,11 @@
 
     #adminControls {
         margin-top: 8px;
-        display: flex;
+        display: none;
         gap: 6px;
         justify-content: flex-end;
     }
+    body.admin-mode #adminControls { display: flex; }
 
     .spin-trigger {
         padding: 9px 14px;
@@ -381,6 +384,19 @@
         30%  { opacity: 0.95; background: white; }
         100% { opacity: 0; }
     }
+    @media (max-width: 768px), (max-height: 500px) and (pointer: coarse) {
+        #resultWrapper { top: 55%; padding: 0 16px; }
+        #result { font-size: clamp(64px, 18vw, 140px); }
+        #grandLabel { min-height: 36px; font-size: clamp(18px, 5vw, 28px); letter-spacing: 4px; }
+        #adminControls { width: 100%; margin-top: 24px; gap: 8px; }
+        body.admin-mode #adminControls { display: grid; grid-template-columns: repeat(2, minmax(0, 120px)); justify-content: center; }
+        #adminControls .spin-trigger { min-height: 48px; padding: 13px 20px; font-size: 16px; }
+        #normalSpinBtn { grid-column: 1 / -1; justify-self: center; min-width: 160px; }
+        #adminControls .key-hint { display: none; }
+        #listContainer { top: 12px; right: 12px; }
+        #adminDrawer { width: min(265px, calc(100vw - 24px)); max-height: 42vh; max-height: 42dvh; overflow-y: auto; }
+        #topLeftLogo { top: 12px; left: 12px; width: 90px; }
+    }
 </style>
 </head>
 <body>
@@ -390,7 +406,7 @@
     <div class="role-box">
         <h2>LUCKY DRAW LIVE</h2>
         <button class="role-btn btn-peserta" onclick="enterAsParticipant()">👀 Masuk Sebagai Peserta (Live)</button>
-        <button class="role-btn btn-admin" onclick="showAdminLogin()">🔑 Masuk Sebagai Admin</button>
+        <button id="adminLoginBtn" type="button" class="role-btn btn-admin" aria-controls="adminLoginSection" aria-expanded="false" onclick="showAdminLogin()">🔑 Masuk Sebagai Admin</button>
 
         <div id="adminLoginSection">
             <input type="password" id="adminPassInput" placeholder="Masukkan Kata Laluan Admin">
@@ -438,10 +454,12 @@
     <div>
         <button id="toggleBtn" onclick="toggleList()" title="Sembunyi/Papar Senarai">—</button>
     </div>
-    <div id="adminControls">
-        <button class="spin-trigger" style="background:#007bff;" onclick="startNormalDraw()">Spin (Space)</button>
-        <button class="spin-trigger" style="background:#d97706;" onclick="startGrandDraw()">Grand (Shift)</button>
-        <button class="spin-trigger" style="background:#dc2626;" onclick="resetDisplay()">Reset</button>
+    <div id="adminControlsDock">
+      <div id="adminControls">
+        <button id="normalSpinBtn" type="button" class="spin-trigger" style="background:#007bff;" onclick="startNormalDraw()">Spin<span class="key-hint"> (Space)</span></button>
+        <button id="grandSpinBtn" type="button" class="spin-trigger" style="background:#d97706;" onclick="startGrandDraw()">Grand<span class="key-hint"> (Shift)</span></button>
+        <button id="resetDrawBtn" type="button" class="spin-trigger" style="background:#dc2626;" onclick="resetDisplay()">Reset</button>
+      </div>
     </div>
 </div>
 
@@ -459,9 +477,32 @@
         databaseURL: "https://mg-luckydraw-default-rtdb.asia-southeast1.firebasedatabase.app"
     };
 
-    firebase.initializeApp(firebaseConfig);
-    const db = firebase.database();
-    const liveRef = db.ref("luckyDrawLive");
+    let liveRef = null;
+    let participantListenerAttached = false;
+    let pendingBroadcast = null;
+
+    function initializeFirebaseConnection() {
+        if (liveRef) return true;
+        if (typeof firebase === "undefined") {
+            if (userRole === "participant") document.getElementById("modeBadge").textContent = "LIVE — Semak sambungan internet";
+            return false;
+        }
+        try {
+            if (!firebase.apps.length) firebase.initializeApp(firebaseConfig);
+            liveRef = firebase.database().ref("luckyDrawLive");
+            if (pendingBroadcast) {
+                const payload = pendingBroadcast;
+                pendingBroadcast = null;
+                liveRef.set(payload).catch(error => console.warn("Live sync:", error));
+            }
+            if (userRole === "participant") listenToLiveUpdates();
+            return true;
+        } catch (error) {
+            console.warn("Live sync:", error);
+            if (userRole === "participant") document.getElementById("modeBadge").textContent = "LIVE — Semak sambungan internet";
+            return false;
+        }
+    }
 
     let userRole = null;
     const ADMIN_PASSWORD = "75944624";
@@ -469,7 +510,12 @@
 
     function showAdminLogin() {
         document.getElementById("adminLoginSection").style.display = "block";
-        document.getElementById("adminPassInput").focus();
+        document.getElementById("adminLoginBtn").setAttribute("aria-expanded", "true");
+        document.getElementById("passError").style.display = "none";
+        // On phones, reveal immediately without opening the keyboard or scrolling.
+        if (window.matchMedia("(min-width: 769px) and (hover: hover) and (pointer: fine)").matches) {
+            document.getElementById("adminPassInput").focus({ preventScroll: true });
+        }
     }
 
     document.getElementById("adminPassInput").addEventListener("keyup", function(e) {
@@ -489,6 +535,7 @@
         const input = document.getElementById("adminPassInput").value;
         if (input === ADMIN_PASSWORD) {
             userRole = "admin";
+            document.body.classList.add("admin-mode");
             unlockAudio();
             document.getElementById("roleModal").style.display = "none";
             document.getElementById("listContainer").style.display = "block";
@@ -508,21 +555,27 @@
 
     function enterAsParticipant() {
         userRole = "participant";
+        document.body.classList.remove("admin-mode");
         unlockAudio();
         document.getElementById("roleModal").style.display = "none";
         document.getElementById("listContainer").remove();
         const badge = document.getElementById("modeBadge");
         badge.style.display = "block";
-        badge.textContent = "🔴 LIVE — Paparan Peserta";
+        badge.textContent = liveRef ? "🔴 LIVE — Paparan Peserta" : "LIVE — Menyambung…";
         listenToLiveUpdates();
     }
 
     function broadcastState(payload) {
         if (userRole !== "admin") return;
-        liveRef.set({
+        const data = {
             ...payload,
             timestamp: Date.now()
-        });
+        };
+        if (!liveRef) {
+            pendingBroadcast = data;
+            return;
+        }
+        liveRef.set(data).catch(error => console.warn("Live sync:", error));
     }
 
     function generatePresetNumbers() {
@@ -863,6 +916,9 @@
     let lastTimestamp = 0;
 
     function listenToLiveUpdates() {
+        if (!liveRef || participantListenerAttached) return;
+        participantListenerAttached = true;
+        document.getElementById("modeBadge").textContent = "🔴 LIVE — Paparan Peserta";
         liveRef.on("value", (snapshot) => {
             const data = snapshot.val();
             if (!data || data.timestamp === lastTimestamp) return;
@@ -1043,6 +1099,23 @@
         canvas.width = window.innerWidth;
         canvas.height = window.innerHeight;
     });
+
+    const compactDrawLayout = window.matchMedia("(max-width: 768px), (max-height: 500px) and (pointer: coarse)");
+    function positionAdminControls() {
+        const controls = document.getElementById("adminControls");
+        const target = compactDrawLayout.matches ? document.getElementById("resultWrapper") : document.getElementById("adminControlsDock");
+        if (controls && target && controls.parentElement !== target) target.appendChild(controls);
+    }
+    positionAdminControls();
+    if (compactDrawLayout.addEventListener) compactDrawLayout.addEventListener("change", positionAdminControls);
+    else compactDrawLayout.addListener(positionAdminControls);
+
+    // Deferred Firebase loading never blocks the role buttons or password field.
+    if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", initializeFirebaseConnection, { once: true });
+    } else {
+        initializeFirebaseConnection();
+    }
 </script>
 </body>
 </html>
