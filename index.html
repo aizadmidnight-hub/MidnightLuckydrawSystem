@@ -81,7 +81,13 @@
     .btn-peserta { background: #28a745; color: white; }
     .btn-admin { background: #ffc107; color: black; }
 
-    #adminLoginSection { display: none; margin-top: 15px; }
+    .admin-disclosure { margin: 0; }
+    .admin-disclosure > summary { display: block; list-style: none; user-select: none; transition: none; }
+    .admin-disclosure > summary::-webkit-details-marker { display: none; }
+    .admin-disclosure > summary::marker { content: ""; }
+    .admin-disclosure > summary:active { transform: none; }
+    #adminLoginSection { margin-top: 15px; }
+    .login-version { margin-top: 12px; font-size: 11px; color: #cbd5e1; opacity: .7; }
     #adminPassInput {
         width: 100%;
         padding: 12px;
@@ -385,6 +391,8 @@
         100% { opacity: 0; }
     }
     @media (max-width: 768px), (max-height: 500px) and (pointer: coarse) {
+        #roleModal .gate-logo { margin-top: max(0px, calc((100vh - 560px) / 2)); margin-top: clamp(0px, calc((100svh - 560px) / 2), 120px); }
+        #roleModal .role-box { margin-bottom: 0; }
         #resultWrapper { top: 55%; padding: 0 16px; }
         #result { font-size: clamp(64px, 18vw, 140px); }
         #grandLabel { min-height: 36px; font-size: clamp(18px, 5vw, 28px); letter-spacing: 4px; }
@@ -406,13 +414,15 @@
     <div class="role-box">
         <h2>LUCKY DRAW LIVE</h2>
         <button class="role-btn btn-peserta" onclick="enterAsParticipant()">👀 Masuk Sebagai Peserta (Live)</button>
-        <button id="adminLoginBtn" type="button" class="role-btn btn-admin" aria-controls="adminLoginSection" aria-expanded="false" onclick="showAdminLogin()">🔑 Masuk Sebagai Admin</button>
-
-        <div id="adminLoginSection">
-            <input type="password" id="adminPassInput" placeholder="Masukkan Kata Laluan Admin">
-            <button class="role-btn btn-peserta" onclick="verifyAdmin()">Sahkan & Masuk</button>
-            <div id="passError" style="color: #ff6b6b; font-size: 14px; margin-top: 5px; display: none;">Kata laluan salah!</div>
-        </div>
+        <details id="adminLoginDisclosure" class="admin-disclosure">
+            <summary id="adminLoginBtn" class="role-btn btn-admin" aria-controls="adminLoginSection">🔑 Masuk Sebagai Admin</summary>
+            <div id="adminLoginSection">
+                <input type="password" id="adminPassInput" placeholder="Masukkan Kata Laluan Admin">
+                <button class="role-btn btn-peserta" onclick="verifyAdmin()">Sahkan & Masuk</button>
+                <div id="passError" style="color: #ff6b6b; font-size: 14px; margin-top: 5px; display: none;">Kata laluan salah!</div>
+            </div>
+        </details>
+        <div class="login-version">LOGIN R2</div>
     </div>
 </div>
 
@@ -509,14 +519,19 @@
     const STORAGE_KEY = "mgLuckyDrawListV1";
 
     function showAdminLogin() {
-        document.getElementById("adminLoginSection").style.display = "block";
-        document.getElementById("adminLoginBtn").setAttribute("aria-expanded", "true");
+        document.getElementById("adminLoginDisclosure").open = true;
+        syncAdminLoginUi();
+    }
+
+    function syncAdminLoginUi() {
+        if (!document.getElementById("adminLoginDisclosure").open) return;
         document.getElementById("passError").style.display = "none";
         // On phones, reveal immediately without opening the keyboard or scrolling.
         if (window.matchMedia("(min-width: 769px) and (hover: hover) and (pointer: fine)").matches) {
             document.getElementById("adminPassInput").focus({ preventScroll: true });
         }
     }
+    document.getElementById("adminLoginDisclosure").addEventListener("toggle", syncAdminLoginUi);
 
     document.getElementById("adminPassInput").addEventListener("keyup", function(e) {
         if (e.key === "Enter") verifyAdmin();
