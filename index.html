@@ -25,18 +25,35 @@
     #roleModal {
         position: fixed;
         inset: 0;
-        background: rgba(0, 0, 0, 0.90);
+        background: linear-gradient(rgba(2,7,13,.84), rgba(2,7,13,.92)), url("logo/bg.jpg") center/cover no-repeat, #02070d;
         z-index: 100;
         display: flex;
         flex-direction: column;
         align-items: center;
-        justify-content: center;
+        justify-content: flex-start;
+        gap: 18px;
+        overflow-y: auto;
         color: white;
         text-align: center;
         padding: 20px;
     }
 
+    #roleModal .gate-logo {
+        width: 160px;
+        max-width: 55%;
+        max-height: 24vh;
+        height: auto;
+        object-fit: contain;
+        display: block;
+        flex-shrink: 0;
+        margin-top: auto;
+        filter: drop-shadow(0 10px 24px rgba(0,0,0,.7));
+        pointer-events: none;
+    }
+
     .role-box {
+        flex-shrink: 0;
+        margin-bottom: auto;
         background: rgba(255, 255, 255, 0.1);
         border: 1px solid rgba(255, 255, 255, 0.25);
         padding: 30px;
@@ -369,6 +386,7 @@
 <body>
 
 <div id="roleModal">
+    <img class="gate-logo" src="logo/mg.png" alt="Logo Midnight Garage" onerror="this.style.display='none'">
     <div class="role-box">
         <h2>LUCKY DRAW LIVE</h2>
         <button class="role-btn btn-peserta" onclick="enterAsParticipant()">👀 Masuk Sebagai Peserta (Live)</button>
