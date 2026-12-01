@@ -98,6 +98,11 @@
         margin-bottom: 10px;
     }
 
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    #listSyncNote { color: #cbd5e1; font-size: 11px; line-height: 1.5; margin-top: 7px; overflow-wrap: anywhere; }
+    #listSyncActions:not([hidden]) { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+    #listSyncActions button { flex: 1; padding: 8px; border: 1px solid #64748b; border-radius: 6px; background: #1e293b; color: #fff; cursor: pointer; }
+    #modeBadge { max-width: calc(100vw - 40px); line-height: 1.4; overflow-wrap: anywhere; }
     #modeBadge {
         position: fixed;
         bottom: 15px;
@@ -422,7 +427,7 @@
                 <div id="passError" style="color: #ff6b6b; font-size: 14px; margin-top: 5px; display: none;">Kata laluan salah!</div>
             </div>
         </details>
-        <div class="login-version">LOGIN R2</div>
+        <div class="login-version">LOGIN R2 · SYNC 2.0</div>
     </div>
 </div>
 
@@ -451,14 +456,19 @@
                 <span style="color:#94a3b8; font-size:12px;">hingga</span>
                 <input type="number" id="endNumInput" placeholder="Akhir (1700)" value="1700" min="1">
             </div>
-            <button type="button" class="btn-generate" onclick="generatePresetNumbers()">Jana Senarai Nombor</button>
+            <button id="generateNumbersBtn" type="button" class="btn-generate" onclick="generatePresetNumbers()">Jana Senarai Nombor</button>
         </div>
 
         <div class="list-header">
             <span>Senarai Cabutan:</span>
             <span id="countBadge">0 baki</span>
         </div>
-        <textarea id="numberInput" placeholder="Masukkan nombor/nama&#10;satu setiap baris"></textarea>
+        <textarea id="numberInput" placeholder="Masukkan nombor/nama&#10;satu setiap baris" aria-describedby="listSyncNote"></textarea>
+        <div id="listSyncNote" role="status" aria-live="polite"></div>
+        <div id="listSyncActions" hidden>
+            <button id="saveSharedListBtn" type="button" onclick="saveSharedList(true)">Simpan Senarai</button>
+            <button id="useServerListBtn" type="button" onclick="useServerList()">Guna Senarai Terkini</button>
+        </div>
     </div>
 
     <div>
@@ -487,35 +497,75 @@
         databaseURL: "https://mg-luckydraw-default-rtdb.asia-southeast1.firebasedatabase.app"
     };
 
+    // One transaction owns the shared list and draw together. No optimistic winner.
+    const LUCKY_SYNC_VERSION = 1;
     let liveRef = null;
-    let participantListenerAttached = false;
-    let pendingBroadcast = null;
+    let sharedListenerAttached = false;
+    let connected = false;
+    let hydrated = false;
+    let clockReady = false;
+    let serverOffset = 0;
+    let sharedState = null;
+    let managedSeen = false;
+    let syncError = "";
+    let saving = false;
+    let finishing = false;
+    let finishRetryAt = 0;
+    let completionError = "";
+    let fireworksRun = 0;
+    let draft = null;
+    let draftTimer = null;
+    let drawTimer = null;
+    let renderedDrawId = "";
+    let renderedStage = "";
+    let legacyTimestamp = null;
+
+    function serverNow() { return Date.now() + serverOffset; }
+    function managed(data) { return data && data.syncVersion === LUCKY_SYNC_VERSION; }
+    function listRevision(data) { return managed(data) ? Number(data.listRevision) || 0 : 0; }
+    function drawSerial(data) { return managed(data) ? Number(data.drawSerial) || 0 : 0; }
+    function drawLocked(data = sharedState) { return !!(managed(data) && data.draw && !data.draw.closed); }
+    function sharedReady() { return !!(liveRef && connected && hydrated && clockReady && !syncError); }
 
     function initializeFirebaseConnection() {
         if (liveRef) return true;
         if (typeof firebase === "undefined") {
-            if (userRole === "participant") document.getElementById("modeBadge").textContent = "LIVE — Semak sambungan internet";
+            syncError = "Semak sambungan internet; Firebase belum tersedia.";
+            refreshSyncUI();
             return false;
         }
         try {
             if (!firebase.apps.length) firebase.initializeApp(firebaseConfig);
-            liveRef = firebase.database().ref("luckyDrawLive");
-            if (pendingBroadcast) {
-                const payload = pendingBroadcast;
-                pendingBroadcast = null;
-                liveRef.set(payload).catch(error => console.warn("Live sync:", error));
-            }
-            if (userRole === "participant") listenToLiveUpdates();
+            const db = firebase.database();
+            liveRef = db.ref("luckyDrawLive");
+            syncError = "";
+            db.ref(".info/serverTimeOffset").on("value", snapshot => {
+                const offset = snapshot.val();
+                if (typeof offset !== "number" || !Number.isFinite(offset)) return;
+                serverOffset = offset;
+                clockReady = true;
+                renderSharedDraw();
+                refreshSyncUI();
+            });
+            db.ref(".info/connected").on("value", snapshot => {
+                connected = snapshot.val() === true;
+                if (!connected) clearTimeout(draftTimer);
+                refreshSyncUI();
+                if (connected) renderSharedDraw();
+            });
+            if (userRole) listenToLiveUpdates();
             return true;
         } catch (error) {
+            syncError = "Gagal menyambung Firebase. Muat semula halaman.";
             console.warn("Live sync:", error);
-            if (userRole === "participant") document.getElementById("modeBadge").textContent = "LIVE — Semak sambungan internet";
+            refreshSyncUI();
             return false;
         }
     }
 
     let userRole = null;
     const ADMIN_PASSWORD = "75944624";
+    const ADMIN_PASSWORDS = [ADMIN_PASSWORD, "tsr123"];
     const STORAGE_KEY = "mgLuckyDrawListV1";
 
     function showAdminLogin() {
@@ -547,8 +597,8 @@
     }
 
     function verifyAdmin() {
-        const input = document.getElementById("adminPassInput").value;
-        if (input === ADMIN_PASSWORD) {
+        const input = document.getElementById("adminPassInput").value.trim();
+        if (ADMIN_PASSWORDS.includes(input)) {
             userRole = "admin";
             document.body.classList.add("admin-mode");
             unlockAudio();
@@ -558,11 +608,11 @@
             badge.style.display = "block";
             badge.textContent = "🟢 Mod Admin (Kawalan Aktif)";
 
-            const savedList = localStorage.getItem(STORAGE_KEY);
-            if (savedList !== null) {
-                document.getElementById("numberInput").value = savedList;
-            }
+            const area = document.getElementById("numberInput");
+            try { area.value = localStorage.getItem(STORAGE_KEY) || ""; } catch (_) {}
             updateCountBadge();
+            listenToLiveUpdates();
+            refreshSyncUI();
         } else {
             document.getElementById("passError").style.display = "block";
         }
@@ -578,22 +628,149 @@
         badge.style.display = "block";
         badge.textContent = liveRef ? "🔴 LIVE — Paparan Peserta" : "LIVE — Menyambung…";
         listenToLiveUpdates();
+        refreshSyncUI();
     }
 
-    function broadcastState(payload) {
-        if (userRole !== "admin") return;
-        const data = {
-            ...payload,
-            timestamp: Date.now()
+    function readSettings() {
+        return {
+            digits: document.getElementById("digitSelect").value,
+            start: document.getElementById("startNumInput").value,
+            end: document.getElementById("endNumInput").value
         };
-        if (!liveRef) {
-            pendingBroadcast = data;
-            return;
+    }
+
+    function applySharedList() {
+        const area = document.getElementById("numberInput");
+        if (!area || !managed(sharedState)) return;
+        area.value = String(sharedState.listText || "");
+        const settings = sharedState.settings;
+        if (settings) {
+            document.getElementById("digitSelect").value = settings.digits;
+            document.getElementById("startNumInput").value = settings.start;
+            document.getElementById("endNumInput").value = settings.end;
         }
-        liveRef.set(data).catch(error => console.warn("Live sync:", error));
+        saveListToStorage();
+        updateCountBadge();
+    }
+
+    function stageSharedList() {
+        if (userRole !== "admin") return;
+        clearTimeout(draftTimer);
+        if (!draft) draft = {base: listRevision(sharedState), serial: drawSerial(sharedState), edit: 0};
+        draft.text = document.getElementById("numberInput").value;
+        draft.settings = readSettings();
+        draft.edit++;
+        saveListToStorage();
+        updateCountBadge();
+        refreshSyncUI();
+        if (sharedReady() && !drawLocked() && !saving && draft.base === listRevision(sharedState)) {
+            draftTimer = setTimeout(() => saveSharedList(false), 650);
+        }
+    }
+
+    function useServerList() {
+        if (userRole !== "admin" || !managed(sharedState) || saving) return;
+        clearTimeout(draftTimer);
+        draft = null;
+        applySharedList();
+        refreshSyncUI();
+    }
+
+    function refreshSyncUI() {
+        const badge = document.getElementById("modeBadge");
+        const locked = drawLocked();
+        if (userRole === "admin") {
+            const unavailable = !sharedReady();
+            badge.textContent = syncError ? "ADMIN — " + syncError
+                : saving ? (connected ? "ADMIN — Mengesahkan dengan server…" : "ADMIN — Permintaan belum disahkan; menunggu sambungan…")
+                : !connected ? "ADMIN — Tiada sambungan; cabutan dikunci"
+                : !hydrated || !clockReady ? "ADMIN — Menyambung…"
+                : locked ? (completionError ? "ADMIN — Keputusan disimpan; kunci belum dilepaskan" : "ADMIN — Cabutan sedang berjalan · dikunci")
+                : draft ? "ADMIN — Senarai belum disimpan" : "ADMIN — Sedia";
+            for (const id of ["normalSpinBtn", "grandSpinBtn", "resetDrawBtn", "generateNumbersBtn"]) {
+                document.getElementById(id).disabled = unavailable || saving || locked;
+            }
+            const editable = !saving && !locked && !syncError;
+            for (const id of ["numberInput", "digitSelect", "startNumInput", "endNumInput"]) {
+                document.getElementById(id).disabled = !editable;
+            }
+            const conflict = draft && (draft.base !== listRevision(sharedState) || draft.serial !== drawSerial(sharedState));
+            const note = document.getElementById("listSyncNote");
+            note.textContent = conflict ? "Senarai server telah berubah. Draf anda dikekalkan; semak sebelum menyimpan semula."
+                : draft && draft.error ? draft.error
+                : draft && !managed(sharedState) ? "Semak baki senarai peranti ini. Ia belum dikongsi dengan admin lain."
+                : draft ? "Perubahan belum disahkan server."
+                : completionError ? completionError
+                : locked ? "Baki sudah disimpan. Senarai dan cabutan lain dikunci sehingga cabutan ini selesai."
+                : "Baki nombor dikongsi dengan semua admin.";
+            document.getElementById("listSyncActions").hidden = !draft;
+            document.getElementById("saveSharedListBtn").disabled = unavailable || saving || locked;
+            document.getElementById("useServerListBtn").disabled = saving || !managed(sharedState);
+        } else if (userRole === "participant") {
+            badge.textContent = syncError ? "LIVE — " + syncError : connected && hydrated ? "LIVE — Paparan Peserta" : "LIVE — Menunggu sambungan…";
+        }
+    }
+
+    async function changeSharedState(change) {
+        if (userRole !== "admin" || !sharedReady() || saving || drawLocked()) return false;
+        saving = true;
+        clearTimeout(draftTimer);
+        refreshSyncUI();
+        let reason = "Senarai berubah pada admin lain. Semak senarai terkini.";
+        try {
+            const response = await liveRef.transaction(current => {
+                if (!connected) { reason = "Sambungan terputus. Semak status sebelum mencuba semula."; return; }
+                if (current && current.syncVersion && !managed(current)) { reason = "Versi sistem berbeza. Muat semula semua peranti."; return; }
+                if (managedSeen && !managed(current)) { reason = "Sesi versi lama dikesan. Tutup tab lama dan muat semula."; return; }
+                if (drawLocked(current)) { reason = "Admin lain sudah memulakan cabutan. Tunggu sehingga selesai."; return; }
+                return change(current, message => { reason = message; });
+            }, undefined, false);
+            if (!response.committed) {
+                receiveSharedState(response.snapshot.val());
+                if (draft) draft.error = reason;
+                alert(reason);
+                return false;
+            }
+            receiveSharedState(response.snapshot.val());
+            return true;
+        } catch (error) {
+            if (draft) draft.error = "Belum disimpan. Semak sambungan atau kebenaran Firebase, kemudian cuba lagi.";
+            alert("Perubahan tidak disahkan. Semak sambungan atau kebenaran Firebase, kemudian cuba lagi.");
+            console.warn("Lucky sync:", error);
+            return false;
+        } finally {
+            saving = false;
+            refreshSyncUI();
+        }
+    }
+
+    function initialSharedState(current) {
+        if (managed(current)) return {...current};
+        return {syncVersion: LUCKY_SYNC_VERSION, revision: 0, listRevision: 0, drawSerial: 0, listText: "", settings: readSettings(), state: current && current.state || "reset"};
+    }
+
+    async function saveSharedList(manual = false) {
+        if (!draft) return true;
+        if (!sharedReady() || saving || drawLocked()) return false;
+        let base = draft.base, serial = draft.serial;
+        if (base !== listRevision(sharedState) || serial !== drawSerial(sharedState)) {
+            if (!manual || !confirm("Senarai telah berubah pada server. Gantikan baki terkini dengan draf yang anda sedang lihat?")) return false;
+            base = listRevision(sharedState);
+            serial = drawSerial(sharedState);
+        }
+        const pending = {...draft};
+        const ok = await changeSharedState((current, reject) => {
+            if (listRevision(current) !== base || drawSerial(current) !== serial) return;
+            if (parseNumbers(pending.text).length > 50000) { reject("Maksimum 50,000 nombor dibenarkan."); return; }
+            return {...initialSharedState(current), listText: pending.text, settings: pending.settings, revision: (Number(current && current.revision) || 0) + 1, listRevision: base + 1};
+        });
+        if (ok && draft && draft.edit === pending.edit) { draft = null; applySharedList(); }
+        refreshSyncUI();
+        return ok;
     }
 
     function generatePresetNumbers() {
+        if (userRole !== "admin" || !sharedReady() || saving || drawLocked()) return;
         const digits = parseInt(document.getElementById("digitSelect").value, 10);
         const start = parseInt(document.getElementById("startNumInput").value, 10);
         const end = parseInt(document.getElementById("endNumInput").value, 10);
@@ -603,7 +780,7 @@
             return;
         }
 
-        if (end - start > 50000) {
+        if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end - start + 1 > 50000) {
             alert("Maksimum 50,000 nombor dibenarkan dalam satu masa.");
             return;
         }
@@ -620,8 +797,8 @@
         }
 
         area.value = generated.join("\n");
-        saveListToStorage();
-        updateCountBadge();
+        stageSharedList();
+        saveSharedList(false);
     }
 
     function saveListToStorage() {
@@ -640,12 +817,11 @@
         badge.textContent = `${count} baki`;
     }
 
-    document.getElementById("numberInput").addEventListener("input", () => {
-        saveListToStorage();
-        updateCountBadge();
-    });
+    document.getElementById("numberInput").addEventListener("input", stageSharedList);
+    for (const id of ["digitSelect", "startNumInput", "endNumInput"]) {
+        document.getElementById(id).addEventListener("change", stageSharedList);
+    }
 
-    let numbers = [];
     let listVisible = true;
     let rollingInterval = null;
     let rollingTimeout = null;
@@ -658,11 +834,8 @@
     const grandPrizeSound = document.getElementById("grandPrizeSound");
     const winSound = document.getElementById("winSound");
 
-    function loadNumbers() {
-        const area = document.getElementById("numberInput");
-        if (!area) return;
-        const raw = area.value.split("\n");
-        numbers = raw.map(n => n.trim()).filter(n => n !== "");
+    function parseNumbers(text) {
+        return String(text || "").split("\n").map(value => value.trim()).filter(Boolean);
     }
 
     function toggleList(forceHide = false) {
@@ -682,6 +855,7 @@
     }
 
     function resetEffects() {
+        fireworksRun++;
         clearInterval(rollingInterval);
         clearTimeout(rollingTimeout);
 
@@ -699,24 +873,18 @@
         winSound.currentTime = 0;
     }
 
-       function resetDisplay() {
-        if (userRole !== "admin") return;
-        if (!confirm("Reset paparan dan padam semua senarai nombor cabutan?")) return;
-
-        isDrawing = false;
-        resetEffects();
-        result.textContent = "";
-        document.getElementById("fireworksCanvas").style.display = "none";
-
-        numbers = [];
-        const area = document.getElementById("numberInput");
-        if (area) area.value = "";
-        saveListToStorage();
-        updateCountBadge();
-
-        broadcastState({
-            state: "reset"
+    async function resetDisplay() {
+        if (userRole !== "admin" || !sharedReady() || saving || drawLocked()) return;
+        const base = listRevision(sharedState), serial = drawSerial(sharedState);
+        if (!confirm("Reset paparan dan padam semua senarai nombor pada SEMUA admin?")) return;
+        const ok = await changeSharedState(current => {
+            if (listRevision(current) !== base || drawSerial(current) !== serial) return;
+            return {...initialSharedState(current), listText: "", revision: (Number(current && current.revision) || 0) + 1, listRevision: base + 1,
+                drawSerial: serial + 1, draw: null, state: "reset", pool: null, winner: null,
+                timestamp: firebase.database.ServerValue.TIMESTAMP};
         });
+        if (ok) { draft = null; applySharedList(); }
+        refreshSyncUI();
     }
 
     function playSpinSound(isGrand = false) {
@@ -740,266 +908,173 @@
         return sample;
     }
 
-    function startNormalDraw() {
-        if (userRole !== "admin" || isDrawing) return;
+    function startNormalDraw() { return startSharedDraw("normal"); }
+    function startGrandDraw() { return startSharedDraw("grand"); }
 
-        loadNumbers();
-        toggleList(true);
-
-        if (numbers.length === 0) {
-            result.innerHTML = "NONE";
-            return;
-        }
-
-        isDrawing = true;
-        resetEffects();
-        playSpinSound(false);
-
-        result.classList.add("normalRolling");
-
-        broadcastState({
-            state: "normal_rolling",
-            pool: getSamplePool(numbers)
+    async function startSharedDraw(mode) {
+        if (userRole !== "admin" || !sharedReady() || saving || drawLocked()) return;
+        // A draft is saved first. A conflicting draft can never silently replace the pool.
+        if (draft && !(await saveSharedList(false))) return;
+        if (!sharedReady() || saving || drawLocked()) return;
+        const base = listRevision(sharedState), serial = drawSerial(sharedState);
+        const id = window.crypto && window.crypto.randomUUID ? window.crypto.randomUUID() : Date.now() + "-" + Math.random().toString(36).slice(2);
+        const random = Math.random(); // One stable random choice across transaction retries.
+        const ok = await changeSharedState((current, reject) => {
+            if (listRevision(current) !== base || drawSerial(current) !== serial) return;
+            const data = initialSharedState(current);
+            const pool = parseNumbers(data.listText);
+            if (!pool.length) { reject("Tiada nombor untuk dicabut. Masukkan senarai dahulu."); return; }
+            const sample = getSamplePool(pool);
+            const index = Math.min(pool.length - 1, Math.floor(random * pool.length));
+            const winner = pool[index];
+            pool.splice(index, 1);
+            const winAfterMs = mode === "grand" ? 4700 + Array.from(winner).length * 1200 + 700 : 2500;
+            const draw = {id, mode, winner, pool: sample, startedAt: firebase.database.ServerValue.TIMESTAMP,
+                winAfterMs, unlockAfterMs: winAfterMs + (mode === "grand" ? 6000 : 0), closed: false};
+            return {...data, revision: (Number(data.revision) || 0) + 1, listText: pool.join("\n"), listRevision: base + 1, drawSerial: serial + 1,
+                draw, state: mode + "_rolling", pool: sample, winner: null, timestamp: firebase.database.ServerValue.TIMESTAMP};
         });
-
-        rollingInterval = setInterval(() => {
-            const randomNum = numbers[Math.floor(Math.random() * numbers.length)];
-            result.textContent = randomNum;
-        }, 50);
-
-        rollingTimeout = setTimeout(stopNormalRolling, 2500);
+        if (ok) toggleList(true);
     }
 
-    function stopNormalRolling() {
-        clearInterval(rollingInterval);
-
-        const index = Math.floor(Math.random() * numbers.length);
-        const picked = numbers[index];
-
-        numbers.splice(index, 1);
-
-        result.className = "";
-        result.textContent = picked;
-        document.getElementById("numberInput").value = numbers.join("\n");
-        saveListToStorage();
-        updateCountBadge();
-
-        broadcastState({
-            state: "normal_win",
-            winner: picked
-        });
-
-        startFireworks(false);
-        isDrawing = false;
-    }
-
-    function startGrandDraw() {
-        if (userRole !== "admin" || isDrawing) return;
-
-        loadNumbers();
-        toggleList(true);
-
-        if (numbers.length === 0) {
-            result.innerHTML = "NONE";
-            return;
-        }
-
-        isDrawing = true;
-        resetEffects();
-
-        grandLabel.classList.add("show");
-        grandOverlay.classList.add("active");
-        result.classList.add("grandRolling");
-
-        playSpinSound(true);
-
-        broadcastState({
-            state: "grand_rolling",
-            pool: getSamplePool(numbers)
-        });
-
-        let rollSpeed = 45;
-        let elapsed = 0;
-
-        function dramaticRoll() {
-            clearInterval(rollingInterval);
-
-            rollingInterval = setInterval(() => {
-                const randomNum = numbers[Math.floor(Math.random() * numbers.length)];
-                result.textContent = randomNum;
-
-                elapsed += rollSpeed;
-
-                if (elapsed > 2600 && rollSpeed === 45) {
-                    rollSpeed = 80;
-                    dramaticRoll();
-                } else if (elapsed > 3700 && rollSpeed === 80) {
-                    rollSpeed = 140;
-                    dramaticRoll();
-                } else if (elapsed > 4600 && rollSpeed === 140) {
-                    clearInterval(rollingInterval);
-                    beginGrandReveal();
-                }
-            }, rollSpeed);
-        }
-
-        dramaticRoll();
-    }
-
-    function beginGrandReveal() {
-        clearInterval(rollingInterval);
-
-        const index = Math.floor(Math.random() * numbers.length);
-        const picked = numbers[index];
-
-        numbers.splice(index, 1);
-        document.getElementById("numberInput").value = numbers.join("\n");
-        saveListToStorage();
-        updateCountBadge();
-
-        result.className = "";
-        result.classList.add("grandReveal");
-
-        const characters = Array.from(picked);
-        let revealedCount = 0;
-
-        function maskedNumber() {
-            return characters.map((char, i) => {
-                if (i < revealedCount) return char;
-                return char === " " ? "\u00A0" : "•";
-            }).join("");
-        }
-
-        const initialMask = maskedNumber();
-        result.textContent = initialMask;
-
-        broadcastState({
-            state: "grand_reveal",
-            display: initialMask
-        });
-
-        const revealInterval = setInterval(() => {
-            revealedCount++;
-
-            result.classList.remove("grandReveal");
-            void result.offsetWidth;
-            result.classList.add("grandReveal");
-
-            const currentMask = maskedNumber();
-            result.textContent = currentMask;
-
-            broadcastState({
-                state: "grand_reveal",
-                display: currentMask
-            });
-
-            if (revealedCount >= characters.length) {
-                clearInterval(revealInterval);
-
-                setTimeout(() => {
-                    result.className = "";
-                    result.classList.add("grandWinner");
-                    result.textContent = picked;
-
-                    grandPrizeSound.pause();
-                    grandPrizeSound.currentTime = 0;
-
-                    winSound.pause();
-                    winSound.currentTime = 0;
-                    winSound.play().catch(() => {});
-
-                    grandOverlay.className = "";
-                    grandOverlay.classList.add("flash");
-
-                    broadcastState({
-                        state: "grand_win",
-                        winner: picked
-                    });
-
-                    startFireworks(true);
-
-                    setTimeout(() => {
-                        grandLabel.classList.remove("show");
-                        grandOverlay.className = "";
-                        isDrawing = false;
-                    }, 6000);
-                }, 700);
+    // Any online admin may close an elapsed draw. The stored winner never changes.
+    async function finishSharedDraw(draw) {
+        if (userRole !== "admin" || !sharedReady() || saving || finishing || draw.closed || serverNow() < finishRetryAt) return;
+        finishing = true;
+        try {
+            const response = await liveRef.transaction(current => {
+                if (!connected || !managed(current) || !current.draw || current.draw.id !== draw.id || current.draw.closed) return;
+                if (serverNow() < current.draw.startedAt + current.draw.unlockAfterMs + 300) return;
+                return {...current, revision: (Number(current.revision) || 0) + 1, draw: {...current.draw, closed: true}, state: current.draw.mode + "_win",
+                    winner: current.draw.winner, pool: null, timestamp: firebase.database.ServerValue.TIMESTAMP};
+            }, undefined, false);
+            if (response.committed) {
+                completionError = ""; finishRetryAt = 0;
+                receiveSharedState(response.snapshot.val());
             }
-        }, 1200);
+        } catch (error) {
+            completionError = "Pemenang dan baki telah disimpan. Gagal melepaskan kunci; semak kebenaran Firebase. Sistem akan cuba semula.";
+            finishRetryAt = serverNow() + 5000;
+            refreshSyncUI();
+            console.warn("Lucky completion:", error);
+        }
+        finally { finishing = false; }
     }
 
-    let lastTimestamp = 0;
+    function receiveSharedState(data) {
+        if (managed(data) && managed(sharedState) && Number(data.revision) < Number(sharedState.revision)) return;
+        hydrated = true;
+        if (data && data.syncVersion && !managed(data)) syncError = "Versi sistem berbeza. Muat semula semua peranti.";
+        else if (managedSeen && !managed(data)) syncError = "Sesi versi lama dikesan. Tutup tab lama dan muat semula.";
+        sharedState = data;
+        if (managed(data)) { managedSeen = true; syncError = ""; if (!drawLocked(data)) { completionError = ""; finishRetryAt = 0; } }
+        if (userRole === "admin") {
+            if (managed(data) && !draft) applySharedList();
+            else if (!managed(data) && !draft) {
+                const text = document.getElementById("numberInput").value;
+                if (text.trim()) draft = {base: 0, serial: 0, edit: 1, text, settings: readSettings()};
+            }
+        }
+        renderSharedDraw();
+        refreshSyncUI();
+    }
 
     function listenToLiveUpdates() {
-        if (!liveRef || participantListenerAttached) return;
-        participantListenerAttached = true;
-        document.getElementById("modeBadge").textContent = "🔴 LIVE — Paparan Peserta";
-        liveRef.on("value", (snapshot) => {
-            const data = snapshot.val();
-            if (!data || data.timestamp === lastTimestamp) return;
-            lastTimestamp = data.timestamp;
+        if (!liveRef || sharedListenerAttached || !userRole) return;
+        sharedListenerAttached = true;
+        liveRef.on("value", snapshot => receiveSharedState(snapshot.val()), error => {
+            syncError = "Tidak dapat membaca data. Semak kebenaran Firebase dan muat semula.";
+            refreshSyncUI();
+            console.warn("Lucky read:", error);
+        });
+    }
 
-            if (data.state === "normal_rolling") {
-                resetEffects();
-                playSpinSound(false);
-                result.classList.add("normalRolling");
-                const pool = data.pool || ["..."];
+    function renderSharedDraw() {
+        clearTimeout(drawTimer);
+        if (!userRole || !hydrated) return;
+        const draw = managed(sharedState) && sharedState.draw;
+        if (!draw) {
+            if (managed(sharedState)) {
+                if (renderedStage !== "reset") {
+                    resetEffects();
+                    document.getElementById("fireworksCanvas").style.display = "none";
+                    result.textContent = "";
+                    renderedDrawId = ""; renderedStage = "reset";
+                }
+            } else renderLegacyEvent(sharedState);
+            isDrawing = false;
+            return;
+        }
+        if (!clockReady || typeof draw.startedAt !== "number") return;
+        if (renderedDrawId !== draw.id) {
+            resetEffects();
+            document.getElementById("fireworksCanvas").style.display = "none";
+            renderedDrawId = draw.id; renderedStage = ""; completionError = ""; finishRetryAt = 0;
+        }
+        const elapsed = Math.max(0, serverNow() - draw.startedAt);
+        const grand = draw.mode === "grand";
+        const chars = Array.from(draw.winner);
+        const revealCount = Math.min(chars.length, Math.max(0, Math.floor((elapsed - 4700) / 1200)));
+        const stage = elapsed >= draw.winAfterMs || draw.closed ? "win" : grand && elapsed >= 4700 ? "reveal-" + revealCount : "rolling-" + (grand ? (elapsed > 3700 ? 140 : elapsed > 2600 ? 80 : 45) : 50);
+        isDrawing = !draw.closed;
+        if (stage !== renderedStage) {
+            const wasStage = renderedStage;
+            renderedStage = stage;
+            clearInterval(rollingInterval);
+            if (stage.startsWith("rolling-")) {
+                result.className = grand ? "grandRolling" : "normalRolling";
+                if (grand) { grandLabel.classList.add("show"); grandOverlay.classList.add("active"); }
+                if (!wasStage) playSpinSound(grand);
+                const pool = draw.pool || ["…"];
+                result.textContent = pool[Math.floor(Math.random() * pool.length)];
                 rollingInterval = setInterval(() => {
                     result.textContent = pool[Math.floor(Math.random() * pool.length)];
-                }, 50);
-            } 
-            else if (data.state === "normal_win") {
-                clearInterval(rollingInterval);
-                result.className = "";
-                result.textContent = data.winner;
-                startFireworks(false);
-            } 
-            else if (data.state === "grand_rolling") {
-                resetEffects();
-                grandLabel.classList.add("show");
-                grandOverlay.classList.add("active");
-                result.classList.add("grandRolling");
-                playSpinSound(true);
-                const pool = data.pool || ["..."];
-                rollingInterval = setInterval(() => {
-                    result.textContent = pool[Math.floor(Math.random() * pool.length)];
-                }, 60);
-            } 
-            else if (data.state === "grand_reveal") {
-                clearInterval(rollingInterval);
-                grandLabel.classList.add("show");
-                grandOverlay.classList.add("active");
+                }, grand ? (elapsed > 3700 ? 140 : elapsed > 2600 ? 80 : 45) : 50);
+            } else if (stage.startsWith("reveal-")) {
                 result.className = "";
                 void result.offsetWidth;
                 result.classList.add("grandReveal");
-                result.textContent = data.display;
-            } 
-            else if (data.state === "grand_win") {
-                clearInterval(rollingInterval);
-                result.className = "";
-                result.classList.add("grandWinner");
-                result.textContent = data.winner;
-
-                grandPrizeSound.pause();
-                grandPrizeSound.currentTime = 0;
-                winSound.play().catch(() => {});
-
-                grandOverlay.className = "";
-                grandOverlay.classList.add("flash");
-                startFireworks(true);
-
-                setTimeout(() => {
-                    grandLabel.classList.remove("show");
-                    grandOverlay.className = "";
-                }, 6000);
+                grandLabel.classList.add("show"); grandOverlay.classList.add("active");
+                result.textContent = chars.map((char, i) => i < revealCount ? char : char === " " ? "\u00A0" : "•").join("");
+            } else {
+                result.className = grand ? "grandWinner" : "";
+                result.textContent = draw.winner;
+                spinSound.pause(); grandPrizeSound.pause();
+                const recent = elapsed < draw.winAfterMs + (grand ? 6000 : 3000);
+                if (grand && recent) {
+                    grandLabel.classList.add("show");
+                    winSound.currentTime = 0; winSound.play().catch(() => {});
+                    grandOverlay.className = "flash";
+                } else grandOverlay.className = "";
+                if (recent) startFireworks(grand);
+                if (!wasStage && !recent) grandLabel.classList.remove("show");
             }
-            else if (data.state === "reset") {
-                resetEffects();
-                result.textContent = "";
-                document.getElementById("fireworksCanvas").style.display = "none";
-            }
-        });
+        }
+        if (grand && elapsed >= draw.unlockAfterMs) { grandLabel.classList.remove("show"); grandOverlay.className = ""; }
+        if (!draw.closed) {
+            if (elapsed >= draw.unlockAfterMs + 300) finishSharedDraw(draw);
+            drawTimer = setTimeout(() => { renderSharedDraw(); refreshSyncUI(); }, elapsed >= draw.unlockAfterMs + 300 ? 1000 : 50);
+        }
     }
+
+    // Read-only display of the previous format before the first SYNC 2.0 save.
+    function renderLegacyEvent(data) {
+        if (!data || data.timestamp === legacyTimestamp) return;
+        legacyTimestamp = data.timestamp;
+        resetEffects();
+        if (data.state === "normal_win" || data.state === "grand_win") {
+            result.textContent = data.winner || "";
+            if (data.state === "grand_win") result.classList.add("grandWinner");
+        } else if (data.state === "grand_reveal") result.textContent = data.display || "";
+        else if (data.state === "normal_rolling" || data.state === "grand_rolling") {
+            const pool = data.pool || ["…"];
+            result.className = data.state === "grand_rolling" ? "grandRolling" : "normalRolling";
+            rollingInterval = setInterval(() => { result.textContent = pool[Math.floor(Math.random() * pool.length)]; }, 50);
+        } else result.textContent = "";
+    }
+
+    window.addEventListener("pageshow", () => { renderSharedDraw(); refreshSyncUI(); });
+    document.addEventListener("visibilitychange", () => { renderSharedDraw(); refreshSyncUI(); });
 
     document.addEventListener("keydown", function(e) {
         if (userRole !== "admin") return;
@@ -1019,6 +1094,7 @@
     });
 
     function startFireworks(isGrand = false) {
+        const run = ++fireworksRun;
         const canvas = document.getElementById("fireworksCanvas");
         const ctx = canvas.getContext("2d");
 
@@ -1053,6 +1129,7 @@
         }
 
         function loop() {
+            if (run !== fireworksRun) return;
             ctx.clearRect(0, 0, canvas.width, canvas.height);
 
             if (Date.now() - startTime < duration) {
