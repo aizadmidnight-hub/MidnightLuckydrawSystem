@@ -427,7 +427,7 @@
                 <div id="passError" style="color: #ff6b6b; font-size: 14px; margin-top: 5px; display: none;">Kata laluan salah!</div>
             </div>
         </details>
-        <div class="login-version">LOGIN R2 · SYNC 2.0</div>
+        <div class="login-version">LOGIN R2 · SYNC 2.0.1</div>
     </div>
 </div>
 
@@ -587,9 +587,18 @@
         if (e.key === "Enter") verifyAdmin();
     });
 
+    function claimAudio(audio) {
+        const version = (audioVersions.get(audio) || 0) + 1;
+        audioVersions.set(audio, version);
+        return version;
+    }
+
     function unlockAudio() {
         [spinSound, grandPrizeSound, winSound].forEach(audio => {
+            const version = claimAudio(audio);
             audio.play().then(() => {
+                // A slow media load must not pause a newer draw that already owns this track.
+                if (audioVersions.get(audio) !== version) return;
                 audio.pause();
                 audio.currentTime = 0;
             }).catch(() => {});
@@ -833,6 +842,7 @@
     const spinSound = document.getElementById("spinSound");
     const grandPrizeSound = document.getElementById("grandPrizeSound");
     const winSound = document.getElementById("winSound");
+    const audioVersions = new WeakMap();
 
     function parseNumbers(text) {
         return String(text || "").split("\n").map(value => value.trim()).filter(Boolean);
@@ -855,6 +865,7 @@
     }
 
     function resetEffects() {
+        [spinSound, grandPrizeSound, winSound].forEach(claimAudio);
         fireworksRun++;
         clearInterval(rollingInterval);
         clearTimeout(rollingTimeout);
@@ -888,6 +899,7 @@
     }
 
     function playSpinSound(isGrand = false) {
+        claimAudio(isGrand ? grandPrizeSound : spinSound);
         if (isGrand) {
             grandPrizeSound.pause();
             grandPrizeSound.currentTime = 0;
@@ -1039,10 +1051,17 @@
             } else {
                 result.className = grand ? "grandWinner" : "";
                 result.textContent = draw.winner;
-                spinSound.pause(); grandPrizeSound.pause();
+                // Normal Spin keeps its original audio tail after the winner appears.
+                // Grand changes from its rolling track to the winner track here.
+                if (grand) {
+                    claimAudio(grandPrizeSound);
+                    grandPrizeSound.pause();
+                    grandPrizeSound.currentTime = 0;
+                }
                 const recent = elapsed < draw.winAfterMs + (grand ? 6000 : 3000);
                 if (grand && recent) {
                     grandLabel.classList.add("show");
+                    claimAudio(winSound);
                     winSound.currentTime = 0; winSound.play().catch(() => {});
                     grandOverlay.className = "flash";
                 } else grandOverlay.className = "";
